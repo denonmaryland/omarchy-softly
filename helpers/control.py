@@ -3,6 +3,7 @@
 
     control.py state                 -> JSON snapshot
     control.py set sounds true|false -> ~/.config/omarchy/softly.json
+    control.py set pause-media true|false -> ~/.config/omarchy/softly.json
     control.py set tap true|false    -> tap to start and stop (false: hold-only), same file
     control.py set submit true|false -> a final spoken "submit" presses Enter, same file
     control.py set pill true|false   -> show the pill while dictating (false: the glow alone), same file
@@ -12,7 +13,8 @@
     control.py restart               -> restart the Voxtype daemon
     control.py fix-add <heard> [type] -> "heard this, type that" fix (empty type drops it), softly.json
     control.py fix-remove <heard>    -> same
-    control.py model <id>            -> speech model fast|balanced|accurate; downloads it first in the background
+    control.py model <id>            -> speech model fast|balanced|accurate|parakeet|instant; downloads it first in the background.
+                                        instant runs Softly's own engine (softly-speech) instead of Voxtype
     control.py cancel-download       -> stop that download
     control.py language <code>       -> Voxtype whisper.language (en, auto, es, ...); other than English
                                         switches to the model's multilingual file, downloading it first
@@ -25,6 +27,7 @@
     control.py mode softly|omarchy [key] -> who owns the dictation keys (Omarchy 4.5+ only; softly.json)
     control.py teardown              -> undo setup (settings and vocabulary stay)
     control.py glow on|off           -> recording glow over the focused window (softly.json "glow")
+    control.py glow shuffle on|off   -> a different look at random every dictation
     control.py glow look <id>        -> pick a look from glow/Looks.js; drops custom tweaks
     control.py glow import           -> a look copied from the Glow Lab, as JSON on stdin
     control.py glow set <key> <value> -> tune the current look (strength 0.9, colA #aabbcc, edges all, ...)
@@ -433,7 +436,8 @@ def setup(hotkey):
             errors.append("Voxtype %s: %s" % (key, err or out))
     if errors:
         return errors
-    code, out, err = run(["systemctl", "--user", "restart", "voxtype"], timeout=30)
+    # While Instant records, Voxtype stays off; its settings apply when it is back.
+    code, out, err = (0, "", "") if engine() == "softly" else run(["systemctl", "--user", "restart", "voxtype"], timeout=30)
     if code != 0:
         return ["Voxtype settings were saved, but its restart failed. Apply setup again to activate them: "
                 + (err or out or "Could not restart Voxtype.")]
@@ -532,6 +536,14 @@ def teardown():
     except OSError as e:
         errors.append(str(e))
     run(["hyprctl", "reload"])
+    # Instant's service goes; its engine and models stay, like the Whisper files.
+    errors += use_voxtype_engine()
+    try:
+        if os.path.exists(SPEECH_UNIT):
+            os.remove(SPEECH_UNIT)
+            run(["systemctl", "--user", "daemon-reload"])
+    except OSError as e:
+        errors.append(str(e))
     if shutil.which("voxtype"):
         backup(VOXTYPE_CONFIG)
         errors += use_whisper_engine()
@@ -655,19 +667,61 @@ def glow_tune(key, value):
     return []
 
 
+# How the screen shows Softly is listening: "glow" (the look, rising inside
+# the window) or "rim" (a thin ink line round the screen edge).
+GLOW_STYLES = ("glow", "rim")
+
+
 def glow_state():
     g = glow_settings()
     look = g.get("look")
     overrides = clean_glow_look(g.get("overrides"))
     return {"enabled": g.get("enabled", True) is not False,
+            "style": g.get("style") if g.get("style") in GLOW_STYLES else "glow",
             "look": look if isinstance(look, str) and GLOW_LOOK_RE.match(look) else "milk",
             "custom": bool(overrides),
+            "shuffle": g.get("shuffle") is True,
             "overrides": overrides}
 
 
-def run(cmd, timeout=10):
+def microphone():
+    """The default input's name, shortened for a settings row; "" when there is
+    none. Only the device name is read, never audio."""
+    code, default, _ = run(["pactl", "get-default-source"], timeout=3)
+    if code != 0 or not default or default.endswith(".monitor"):
+        return ""
+    code, out, _ = run(["pactl", "-f", "json", "list", "sources"], timeout=3)
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        sources = json.loads(out) if code == 0 else []
+    except ValueError:
+        sources = []
+    for s in sources:
+        if isinstance(s, dict) and s.get("name") == default:
+            desc = str(s.get("description") or "")
+            if default.startswith("alsa_input.pci-"):
+                return "Built-in microphone"
+            return re.sub(r"\s+(Analog|Digital)\s+(Stereo|Mono)$", "", desc).strip() or "Microphone"
+    return "Microphone"
+
+
+def service(action):
+    """Start or stop the recording daemon (Voxtype, or Softly's own engine for
+    Instant) for this session, not at login."""
+    unit = engine_unit()
+    code, _, err = run(["systemctl", "--user", action, unit], timeout=30)
+    name = "Voxtype" if unit == "voxtype" else "Softly's speech engine"
+    return [] if code == 0 else [err or "Could not " + action + " " + name + "."]
+
+
+def speech_daemon_state():
+    path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "softly-speech", "state")
+    return read_text(path).strip() or "unknown"
+
+
+def run(cmd, timeout=10, env=None):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           env=None if env is None else {**os.environ, **env})
         return p.returncode, p.stdout.strip(), p.stderr.strip()
     except (OSError, subprocess.SubprocessError) as e:
         return 1, "", str(e)
@@ -745,6 +799,330 @@ MODELS = [
     {"id": "parakeet", "name": "Parakeet", "detail": "Fast on CPU · detects 25 languages · no vocabulary hints",
      "engine": "parakeet", "dir": "parakeet-tdt-0.6b-v3-int8", "sizeMB": 640},
 ]
+# Instant: Softly's own engine (speech/softly-speech.mjs), the pipeline T3 Code
+# uses: Parakeet Unified streamed through transcribe.cpp while you talk, Silero
+# dropping silence, Vulkan when there is a GPU. English only; takes the
+# vocabulary as Parakeet hot words. Voxtype is stopped while it is picked.
+SPEECH_HF = "https://huggingface.co/handy-computer/"
+INSTANT_FILES = [
+    {"file": "parakeet-unified-en-0.6b-Q8_0.gguf", "sizeMB": 698,
+     "url": SPEECH_HF + "parakeet-unified-en-0.6b-gguf/resolve/7e948f21b7bdbac698d3318db9d350f1096f3b6c/parakeet-unified-en-0.6b-Q8_0.gguf",
+     "sha256": "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795"},
+    {"file": "silero-vad-v6.2-F32.gguf", "sizeMB": 1,
+     "url": SPEECH_HF + "silero-vad-v6.2-gguf/resolve/97bbd75179f535e4708bccdf61e9278b8b60dfc7/silero-vad-v6.2-F32.gguf",
+     "sha256": "0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6"},
+]
+MODELS.append({"id": "instant", "name": "Instant", "detail": "Parakeet, streamed while you talk · English · vocabulary hints",
+               "engine": "softly", "sizeMB": 770})
+
+
+def data_home():
+    x = os.environ.get("XDG_DATA_HOME", "")
+    return x if x.startswith("/") else os.path.expanduser("~/.local/share")
+
+
+SPEECH_SRC = os.path.join(PLUGIN_DIR, "speech")
+SPEECH_HOME = os.path.join(data_home(), "softly", "speech")
+SPEECH_MODELS = os.path.join(data_home(), "softly", "models")
+SPEECH_UNIT = os.path.join(config_home(), "systemd", "user", "softly-speech.service")
+SPEECH_SOURCES = ("softly-speech.mjs", "speechAudio.mjs", "package.json", "package-lock.json") + tuple(
+    "cleanup/" + f + ".mjs" for f in ("atoms", "bpe", "clock", "config", "crf", "decode", "itn", "itnCode",
+                                      "runtime", "safety", "text"))
+# The cleanup pass T3 Code runs after transcription (Hex's cleanup tagger 3:
+# MIT code, weights fine-tuned from ModernBERT-base, Apache-2.0): drops
+# fillers, false starts and spoken corrections, fixes punctuation, casing and
+# numbers, never rewrites a word. Optional: without it, fillers are removed
+# from a word list as before.
+CLEANUP = {"url": "https://github.com/anomalyco/hex/releases/download/model-cleanup-tagger-3/HexCleanupTagger-3-onnx.zip",
+           "bytes": 26975342, "sha256": "e8e468e3e36b45a0c62f6aab136a49ecb0de451e43690f02bffe5303140c42ce"}
+CLEANUP_DIR = "cleanup-tagger-3"
+# Each file the bundle must hold, with an upper bound on its unpacked size.
+CLEANUP_FILES = {"tokenizer.json": 16 << 20, "runtime.json": 1 << 20, "cleanup_tagger_v3.int8.onnx": 64 << 20}
+
+
+def engine():
+    """Which daemon records: "softly" (Instant) or "voxtype" (every other model)."""
+    return "softly" if read_settings().get("engine") == "softly" else "voxtype"
+
+
+def engine_unit():
+    return "softly-speech" if engine() == "softly" else "voxtype"
+
+
+def speech_installed():
+    """The engine's code is current and its native package is in place."""
+    for package in ("transcribe-cpp", "onnxruntime-node"):
+        if not os.path.exists(os.path.join(SPEECH_HOME, "node_modules", package, "package.json")):
+            return False
+    return all(read_text(os.path.join(SPEECH_SRC, f)) == read_text(os.path.join(SPEECH_HOME, f)) for f in SPEECH_SOURCES)
+
+
+def install_speech():
+    """Copies the engine next to the models and installs its dependencies
+    (transcribe-cpp and onnxruntime-node, pinned by the lockfile), then the
+    cleanup model. Needs Node and npm."""
+    if not shutil.which("node") or not shutil.which("npm"):
+        return ["Instant needs Node.js and npm: sudo pacman -S nodejs npm"]
+    try:
+        os.makedirs(SPEECH_HOME, exist_ok=True)
+        for f in SPEECH_SOURCES:
+            os.makedirs(os.path.dirname(os.path.join(SPEECH_HOME, f)), exist_ok=True)
+            shutil.copyfile(os.path.join(SPEECH_SRC, f), os.path.join(SPEECH_HOME, f))
+        os.chmod(os.path.join(SPEECH_HOME, "softly-speech.mjs"), 0o755)
+    except OSError as e:
+        return ["Could not install Softly's speech engine: " + str(e)]
+    # ONNX Runtime's install script only fetches CUDA support, which the cleanup pass does not use.
+    code, out, err = run(["npm", "ci", "--omit=dev", "--no-audit", "--no-fund", "--prefix", SPEECH_HOME], timeout=600,
+                         env={"ONNXRUNTIME_NODE_INSTALL_CUDA": "skip", "ONNXRUNTIME_NODE_INSTALL": "skip"})
+    if code != 0 or not speech_installed():
+        return ["Could not install Softly's speech engine: " + ((err or out).strip().splitlines() or ["npm failed"])[-1]]
+    prune_onnxruntime()
+    error = install_cleanup()
+    if error:
+        print("softly: cleanup model not installed, fillers come off by word list: " + error, file=sys.stderr)
+    return []
+
+
+def prune_onnxruntime():
+    """onnxruntime-node ships every platform's library (~300 MB); keep this one's."""
+    import platform
+    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower(), "")
+    root = os.path.join(SPEECH_HOME, "node_modules", "onnxruntime-node", "bin")
+    for napi in (os.listdir(root) if os.path.isdir(root) else []):
+        for system in os.listdir(os.path.join(root, napi)):
+            path = os.path.join(root, napi, system)
+            if system != "linux":
+                shutil.rmtree(path, ignore_errors=True)
+                continue
+            for a in os.listdir(path):
+                if arch and a != arch:
+                    shutil.rmtree(os.path.join(path, a), ignore_errors=True)
+
+
+def cleanup_installed():
+    folder = os.path.join(SPEECH_MODELS, CLEANUP_DIR)
+    return read_text(os.path.join(folder, ".pin")).strip() == CLEANUP["sha256"] and all(
+        os.path.isfile(os.path.join(folder, f)) for f in CLEANUP_FILES)
+
+
+def unpack_cleanup(archive, destination):
+    """Takes only the bundle's known files, flat or under one folder, within
+    their size limits (T3's rules); "" or why the archive was refused."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(archive) as z:
+            entries = z.infolist()
+            if len(entries) > 16:
+                return "unexpected cleanup bundle"
+            found = set()
+            os.makedirs(destination)
+            for entry in entries:
+                if entry.filename.endswith("/"):
+                    continue
+                parts = entry.filename.split("/")
+                name = parts[-1]
+                limit = CLEANUP_FILES.get(name)
+                if (len(parts) > 2 or limit is None or name in found or entry.file_size > limit
+                        or entry.flag_bits & 1 or entry.compress_type not in (0, 8)):
+                    return "unexpected cleanup bundle"
+                found.add(name)
+                with z.open(entry) as src, open(os.path.join(destination, name), "xb") as dst:
+                    shutil.copyfileobj(src, dst)
+            if found != set(CLEANUP_FILES):
+                return "incomplete cleanup bundle"
+            json.loads(read_text(os.path.join(destination, "runtime.json")))
+    except (OSError, ValueError, zipfile.BadZipFile) as e:
+        return str(e) or "bad cleanup bundle"
+    return ""
+
+
+def install_cleanup(progress=lambda p: None):
+    """Downloads, verifies and unpacks the cleanup model; "" when it is in place."""
+    if cleanup_installed():
+        return ""
+    os.makedirs(SPEECH_MODELS, exist_ok=True)
+    staging = tempfile.mkdtemp(prefix=".cleanup-", dir=SPEECH_MODELS)
+    try:
+        archive = os.path.join(staging, "bundle.zip")
+        error = fetch_verified(CLEANUP["url"], CLEANUP["sha256"], archive, progress)
+        if error:
+            return error
+        if os.path.getsize(archive) != CLEANUP["bytes"]:
+            return "The cleanup download did not verify."
+        unpacked = os.path.join(staging, "bundle")
+        error = unpack_cleanup(archive, unpacked)
+        if error:
+            return error
+        with open(os.path.join(unpacked, ".pin"), "w") as f:
+            f.write(CLEANUP["sha256"])
+        folder = os.path.join(SPEECH_MODELS, CLEANUP_DIR)
+        shutil.rmtree(folder, ignore_errors=True)
+        os.replace(unpacked, folder)
+        return ""
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+# Omarchy 4.5+'s own dictation keys (Alt + Space, Right Alt, F9, Super + Ctrl +
+# X) run `omarchy dictation`, which calls omarchy-dictation-<backend> for the
+# backend in ~/.config/omarchy/defaults/dictation, and binds them only while a
+# program named <backend> is installed. While Instant is picked Voxtype is off,
+# so Softly takes Voxtype's place there: an adapter and a `softly` command (the
+# engine's own CLI), both in ~/.local/bin. Another backend picked in Omarchy
+# (Superwhisper, say) is left alone.
+OMARCHY_BACKEND = os.path.join(config_home(), "omarchy", "defaults", "dictation")
+OMARCHY_ADAPTER = os.path.expanduser("~/.local/bin/omarchy-dictation-softly")
+SOFTLY_CMD = os.path.expanduser("~/.local/bin/softly")
+ADAPTER_TEXT = """#!/bin/bash
+# Written by Softly while its Instant model is picked: Omarchy's dictation keys
+# (omarchy dictation start|stop|toggle) drive Softly's speech engine. Softly
+# puts Voxtype back as Omarchy's dictation backend, and removes this, when
+# another model is picked.
+engine="%s"
+case "${1:-}" in
+  start|toggle) exec "$engine" record "$1" ;;
+  stop) "$engine" record stop >/dev/null 2>&1; exit 0 ;;
+  *) echo "Usage: omarchy-dictation-softly <start|stop|toggle>" >&2; exit 1 ;;
+esac
+"""
+
+
+def omarchy_backend():
+    return read_text(OMARCHY_BACKEND).strip().split("\n")[0].strip()
+
+
+def set_omarchy_backend(name):
+    os.makedirs(os.path.dirname(OMARCHY_BACKEND), exist_ok=True)
+    atomic_write(OMARCHY_BACKEND, name + "\n")
+
+
+def link_omarchy_backend():
+    """Instant on: Omarchy's dictation keys record with Softly instead of a stopped Voxtype."""
+    if not omarchy_dictation():
+        return []
+    try:
+        os.makedirs(os.path.dirname(OMARCHY_ADAPTER), exist_ok=True)
+        engine_cli = os.path.join(SPEECH_HOME, "softly-speech.mjs")
+        if read_text(OMARCHY_ADAPTER) != ADAPTER_TEXT % engine_cli:
+            atomic_write(OMARCHY_ADAPTER, ADAPTER_TEXT % engine_cli)
+        os.chmod(OMARCHY_ADAPTER, 0o755)
+        if os.path.islink(SOFTLY_CMD) and os.readlink(SOFTLY_CMD) != engine_cli:
+            os.remove(SOFTLY_CMD)
+        if not os.path.lexists(SOFTLY_CMD):
+            os.symlink(engine_cli, SOFTLY_CMD)
+        current = omarchy_backend()
+        if current in ("", "voxtype"):
+            settings = read_settings()
+            settings["omarchyBackendBefore"] = current or "voxtype"
+            write_settings(settings)
+            set_omarchy_backend("softly")
+    except OSError as e:
+        return ["Could not hand Omarchy's dictation keys to Softly: " + str(e)]
+    return []
+
+
+def unlink_omarchy_backend():
+    """Instant off: Omarchy's keys go back to the backend they had (Voxtype)."""
+    errors = []
+    settings = read_settings()
+    before = settings.pop("omarchyBackendBefore", None)
+    if before is not None:
+        write_settings(settings)
+    try:
+        if omarchy_backend() == "softly":
+            set_omarchy_backend(before or "voxtype")
+        if os.path.exists(OMARCHY_ADAPTER) and "Written by Softly" in read_text(OMARCHY_ADAPTER):
+            os.remove(OMARCHY_ADAPTER)
+        if os.path.islink(SOFTLY_CMD) and os.readlink(SOFTLY_CMD).endswith("softly-speech.mjs"):
+            os.remove(SOFTLY_CMD)
+    except OSError as e:
+        errors.append("Could not give Omarchy's dictation keys back to Voxtype: " + str(e))
+    return errors
+
+
+def refresh_engine():
+    """After a plugin update: an Instant engine whose code changed is
+    reinstalled and restarted, and a missing cleanup model fetched. A no-op
+    when everything is current, so the shell runs it on every load."""
+    if engine() != "softly":
+        return []
+    errors = link_omarchy_backend()
+    if errors:
+        return errors
+    restart_needed = False
+    if not speech_installed():
+        errors = install_speech()
+        if errors:
+            return errors
+        restart_needed = True
+    elif not cleanup_installed():
+        restart_needed = install_cleanup() == ""
+    if restart_needed:
+        code, _, err = run(["systemctl", "--user", "restart", "softly-speech"], timeout=30)
+        if code != 0:
+            return [err or "Could not restart Softly's speech engine."]
+    return []
+
+
+SPEECH_UNIT_TEXT = """# Written by Softly when the Instant model is picked; disabled when another model is.
+[Unit]
+Description=Softly speech engine (Parakeet, streaming)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env node %h/.local/share/softly/speech/softly-speech.mjs serve
+Restart=on-failure
+RestartSec=5
+Environment=XDG_RUNTIME_DIR=%t
+
+[Install]
+WantedBy=graphical-session.target
+"""
+
+
+def use_softly_engine():
+    """Instant on: softly-speech records from login on; Voxtype stops and stays off."""
+    if not speech_installed():
+        errors = install_speech()
+        if errors:
+            return errors
+    try:
+        os.makedirs(os.path.dirname(SPEECH_UNIT), exist_ok=True)
+        atomic_write(SPEECH_UNIT, SPEECH_UNIT_TEXT)
+    except OSError as e:
+        return ["Could not install the speech service: " + str(e)]
+    run(["systemctl", "--user", "daemon-reload"])
+    settings = read_settings()
+    settings["engine"] = "softly"
+    write_settings(settings)
+    run(["systemctl", "--user", "disable", "--now", "voxtype"], timeout=30)
+    errors = link_omarchy_backend()
+    if errors:
+        return errors
+    code, _, err = run(["systemctl", "--user", "enable", "softly-speech"], timeout=30)
+    if code != 0:
+        return [err or "Could not enable Softly's speech engine."]
+    code, _, err = run(["systemctl", "--user", "restart", "softly-speech"], timeout=30)
+    return [] if code == 0 else [err or "Could not start Softly's speech engine."]
+
+
+def use_voxtype_engine():
+    """Instant off: Voxtype records again, as before. The caller restarts it."""
+    errors = unlink_omarchy_backend()
+    if read_settings().get("engine") != "softly" and not os.path.exists(SPEECH_UNIT):
+        return errors
+    settings = read_settings()
+    settings.pop("engine", None)
+    write_settings(settings)
+    if os.path.exists(SPEECH_UNIT):
+        run(["systemctl", "--user", "disable", "--now", "softly-speech"], timeout=30)
+    if shutil.which("voxtype"):
+        run(["systemctl", "--user", "enable", "voxtype"], timeout=30)
+    return errors
+
+
 # Parakeet needs Voxtype's ONNX binary; this drop-in runs the daemon with it.
 ENGINE_DROPIN = os.path.join(config_home(), "systemd", "user", "voxtype.service.d", "30-softly-engine.conf")
 
@@ -770,6 +1148,8 @@ def current_language():
 
 def model_file(model, language=None):
     """The file a model needs for the language: English-only, or multilingual."""
+    if model.get("engine") == "softly":
+        return {"file": INSTANT_FILES[0]["file"], "sizeMB": model["sizeMB"]}
     if model.get("engine") == "parakeet":
         return {"file": model["dir"], "sizeMB": model["sizeMB"]}
     language = current_language() if language is None else language
@@ -777,6 +1157,8 @@ def model_file(model, language=None):
 
 
 def model_downloaded(model, language=None):
+    if model.get("engine") == "softly":
+        return all(os.path.exists(os.path.join(SPEECH_MODELS, f["file"])) for f in INSTANT_FILES) and speech_installed()
     path = os.path.join(models_dir(), model_file(model, language)["file"])
     if model.get("engine") == "parakeet":
         return os.path.exists(os.path.join(path, "encoder-model.int8.onnx"))
@@ -796,6 +1178,8 @@ def model_by_id(model_id):
 
 
 def current_model_id(model_setting):
+    if engine() == "softly":
+        return "instant"
     if os.path.exists(ENGINE_DROPIN) and voxtype_get("engine") == "parakeet":
         return "parakeet"
     name = os.path.basename(model_setting or "")
@@ -828,6 +1212,13 @@ def write_download(data):
 
 
 def use_model(model):
+    if model.get("engine") == "softly":
+        if current_language() != "en":
+            return ["Instant understands English only. Set the language to English first."]
+        return use_softly_engine()
+    errors = use_voxtype_engine()
+    if errors:
+        return errors
     if model.get("engine") == "parakeet":
         binary = onnx_binary()
         if not binary:
@@ -925,6 +1316,18 @@ def download_model(model_id):
 
     signal.signal(signal.SIGTERM, stop)
     report("downloading")
+    if model.get("engine") == "softly":
+        errors = download_instant(report)
+        if not errors:
+            errors = use_model(model)
+        if errors:
+            report("failed", 0, errors[0])
+        else:
+            try:
+                os.remove(DOWNLOAD)
+            except OSError:
+                pass
+        return
     if model.get("engine") == "parakeet":
         # Voxtype's ONNX build fetches and checks its own model files.
         binary = onnx_binary()
@@ -983,6 +1386,60 @@ def download_model(model_id):
             pass
 
 
+def fetch_verified(url, sha256, dest, progress):
+    """Downloads to dest.part, checks the hash, then moves it into place."""
+    part = dest + ".part"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Softly/" + plugin_version() + " (Omarchy)"})
+        digest = hashlib.sha256()
+        with urllib.request.urlopen(req, timeout=30) as r, open(part, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            done, last = 0, -1
+            while True:
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                f.write(chunk)
+                digest.update(chunk)
+                done += len(chunk)
+                step = int(done * 100 / total) if total else 0
+                if step != last:
+                    last = step
+                    progress(done / total if total else 0)
+        if digest.hexdigest() != sha256:
+            os.remove(part)
+            return "The download did not verify. Try again."
+        os.replace(part, dest)
+        return ""
+    except Exception as e:  # network, disk
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        return str(e)
+
+
+def download_instant(report):
+    """The engine first (small, and fails fast without npm), then the two models."""
+    if not speech_installed():
+        errors = install_speech()
+        if errors:
+            return errors
+    os.makedirs(SPEECH_MODELS, exist_ok=True)
+    total = sum(f["sizeMB"] for f in INSTANT_FILES)
+    before = 0.0
+    for f in INSTANT_FILES:
+        share = f["sizeMB"] / total
+        dest = os.path.join(SPEECH_MODELS, f["file"])
+        if not os.path.exists(dest):
+            error = fetch_verified(f["url"], f["sha256"], dest, lambda p, b=before, w=share: report("downloading", b + p * w))
+            if error:
+                return [error]
+        before += share
+    report("verifying", 1)
+    return []
+
+
 def set_language(code):
     if code not in [c for c, _ in LANGUAGES]:
         return ["Unknown language: " + code]
@@ -991,18 +1448,29 @@ def set_language(code):
         return [err or out or "Could not write the Voxtype config."]
     # Re-pick the current model: English and other languages use different
     # files. One on disk is switched to (and Voxtype restarted) straight away.
-    return choose_model(current_model_id(voxtype_get("whisper.model")) or "balanced")
+    current = current_model_id(voxtype_get("whisper.model")) or "balanced"
+    # Instant is English only; another language goes back to Voxtype's Balanced.
+    if current == "instant" and code != "en":
+        current = "balanced"
+    return choose_model(current)
 
 
 def restart():
+    # Softly's engine reads the vocabulary at the start of every dictation:
+    # nothing to restart, and Voxtype must stay off while it records.
+    if engine() == "softly":
+        return []
     code, _, err = run(["systemctl", "--user", "restart", "voxtype"], timeout=30)
     return [] if code == 0 else [err or "Could not restart Voxtype."]
 
 
 def state(errors=None):
     settings = read_settings()
-    _, active, _ = run(["systemctl", "--user", "is-active", "voxtype"])
-    code, daemon, _ = run(["voxtype", "status"])
+    _, active, _ = run(["systemctl", "--user", "is-active", engine_unit()])
+    if engine() == "softly":
+        code, daemon = 0, speech_daemon_state()
+    else:
+        code, daemon, _ = run(["voxtype", "status"])
     _, model, _ = run(["voxtype", "config", "get", "whisper.model"])
     errors = errors or []
     language = current_language()
@@ -1010,8 +1478,10 @@ def state(errors=None):
         "ok": not errors,
         "errors": errors,
         "sounds": settings.get("sounds", True) is not False,
+        "pauseMedia": settings.get("pauseMedia", True) is not False,
         "tapToStart": settings.get("tapToStart", True) is not False,
         "submitWord": settings.get("submitWord") is True,
+        "scratchThat": settings.get("scratchThat", True) is not False,
         "pill": settings.get("pill", True) is not False,
         "panelWide": settings.get("panelWide") is True,
         "pillTheme": settings.get("pillTheme") if isinstance(settings.get("pillTheme"), str) else "omarchy",
@@ -1032,6 +1502,8 @@ def state(errors=None):
         "dictationMode": dictation_mode(),
         "omarchyDictation": omarchy_dictation_info(),
         "glow": glow_state(),
+        "microphone": microphone(),
+        "engine": engine(),
     }
 
 
@@ -1041,6 +1513,10 @@ def main(argv):
     if cmd == "set" and len(argv) == 4 and argv[2] == "sounds":
         settings = read_settings()
         settings["sounds"] = argv[3].lower() in ("1", "true", "yes", "on")
+        write_settings(settings)
+    elif cmd == "set" and len(argv) == 4 and argv[2] == "pause-media":
+        settings = read_settings()
+        settings["pauseMedia"] = argv[3].lower() in ("1", "true", "yes", "on")
         write_settings(settings)
     elif cmd == "set" and len(argv) == 4 and argv[2] == "tap":
         settings = read_settings()
@@ -1057,6 +1533,10 @@ def main(argv):
     elif cmd == "set" and len(argv) == 4 and argv[2] == "submit":
         settings = read_settings()
         settings["submitWord"] = argv[3].lower() in ("1", "true", "yes", "on")
+        write_settings(settings)
+    elif cmd == "set" and len(argv) == 4 and argv[2] == "scratch":
+        settings = read_settings()
+        settings["scratchThat"] = argv[3].lower() in ("1", "true", "yes", "on")
         write_settings(settings)
     elif cmd == "set" and len(argv) == 4 and argv[2] == "theme":
         if re.fullmatch(r"[a-z0-9-]{1,32}", argv[3]):
@@ -1088,6 +1568,8 @@ def main(argv):
     elif cmd == "download-model" and len(argv) == 3:
         download_model(argv[2])
         return 0
+    elif cmd == "refresh-engine":
+        errors = refresh_engine()
     elif cmd == "restart":
         errors = restart()
     elif cmd == "remember" and len(argv) == 3:
@@ -1121,6 +1603,19 @@ def main(argv):
             save_glow(g)
         else:
             errors = ["Unknown glow look: " + argv[3]]
+    elif cmd == "glow" and len(argv) == 4 and argv[2] == "shuffle" and argv[3] in ("on", "off"):
+        g = glow_settings()
+        g["shuffle"] = argv[3] == "on"
+        save_glow(g)
+    elif cmd == "glow" and len(argv) == 4 and argv[2] == "style":
+        if argv[3] in GLOW_STYLES:
+            g = glow_settings()
+            g["style"] = argv[3]
+            save_glow(g)
+        else:
+            errors = ["Unknown glow style: " + argv[3]]
+    elif cmd == "service" and len(argv) == 3 and argv[2] in ("start", "stop"):
+        errors = service(argv[2])
     elif cmd == "glow" and len(argv) == 5 and argv[2] == "set":
         errors = glow_tune(argv[3], argv[4])
     elif cmd == "glow" and len(argv) == 3 and argv[2] == "import":

@@ -18,6 +18,11 @@ Scope {
     property real rms: 0
     // softly.json "glow": { look, overrides }
     property var config: ({})
+    // "glow" draws the look; "rim" only a thin ink line round the screen edge
+    // (Solid Glass's lit rim), brightening with the voice.
+    property string style: "glow"
+    property color ink: "#ebebeb"
+    readonly property bool rim: style === "rim"
     readonly property var look: Looks.resolve(config)
     readonly property var glyphs: Looks.atlasGlyphs(look)
 
@@ -38,7 +43,7 @@ Scope {
     // current in the background; and presence eases in from rest instead of
     // jumping at full speed.
     onWantChanged: {
-        if (want) { onset = { want: Date.now(), visible: 0, full: 0, frames: [] }; refresh(); fadeOut.stop(); fadeIn.restart(); ignition.restart() }
+        if (want) { onset = { want: Date.now(), visible: 0, full: 0, frames: [], count: 0, worst: 0, slow: [] }; refresh(); fadeOut.stop(); fadeIn.restart(); ignition.restart() }
         else { fadeIn.stop(); ignition.stop(); kick = 0; fadeOut.restart() }
     }
     onLookChanged: refreshSoon.restart()
@@ -49,7 +54,11 @@ Scope {
     // bouncing. One curve for the glow and the pill so they read as one gesture.
     readonly property var easeOut: [0.23, 1, 0.32, 1, 1, 1]
     NumberAnimation { id: fadeIn; target: glow; property: "presence"; to: 1; duration: 210; easing.type: Easing.BezierSpline; easing.bezierCurve: glow.easeOut }
-    NumberAnimation { id: fadeOut; target: glow; property: "presence"; to: 0; duration: 170; easing.type: Easing.BezierSpline; easing.bezierCurve: glow.easeOut }
+    // The exit is the exception to "exits shorter than entrances": at 170 ms on
+    // the entrance curve the light was 90% gone within 60 ms and read as cut
+    // off. It now lingers a beat and dissolves evenly while the light sinks.
+    readonly property var dissolve: [0.4, 0, 0.2, 1, 1, 1]
+    NumberAnimation { id: fadeOut; target: glow; property: "presence"; to: 0; duration: 420; easing.type: Easing.BezierSpline; easing.bezierCurve: glow.dissolve }
     // The "I'm listening" bloom: on the key press the light swells up from the
     // edge before any voice arrives, then settles to its resting height.
     property real kick: 0
@@ -79,6 +88,14 @@ Scope {
     }
     function step(dt) {
         if (want && onset.frames.length < 30) onset.frames.push(Math.round(dt * 1000))
+        // Whole session, fade-out included: how many frames, the worst one, and
+        // when the slow ones (over 25 ms, a missed refresh at 60 Hz) happened.
+        if (onset.want && (want || presence > 0.001)) {
+            const ms = Math.round(dt * 1000)
+            onset.count = (onset.count || 0) + 1
+            if (ms > (onset.worst || 0)) onset.worst = ms
+            if (ms > 25 && onset.slow && onset.slow.length < 60) onset.slow.push([Date.now() - onset.want, ms])
+        }
         dt = Math.max(0, Math.min(0.05, dt))
         time += dt
         const target = want ? Math.min(1, Math.sqrt(Math.max(0, rms)) * 2.2) : 0
@@ -95,7 +112,7 @@ Scope {
         r = spring(glowLevel, glowVel, Math.max(level, kick), 16, 6)
         glowLevel = Math.max(0, Math.min(1, r[0])); glowVel = r[1]
         if (glowLevel <= 0 || glowLevel >= 1) glowVel = 0
-        if (look.particles !== "off" || particles.count > 0) particles.advance(dt)
+        if (!rim && (look.particles !== "off" || particles.count > 0)) particles.advance(dt)
     }
     FrameAnimation {
         running: glow.running
@@ -183,7 +200,7 @@ Scope {
         ShaderEffect {
             id: shader
             anchors.fill: parent
-            visible: glow.presence > 0.001 || glow.warm
+            visible: !glow.rim && (glow.presence > 0.001 || glow.warm)
             opacity: Math.max(glow.presence, glow.warm ? 0.004 : 0)
             blending: true
             fragmentShader: Qt.resolvedUrl("glow.frag.qsb")
@@ -223,7 +240,7 @@ Scope {
         Particles {
             id: particles
             anchors.fill: parent
-            visible: glow.presence > 0.001 && glow.look.particles !== "off"
+            visible: !glow.rim && glow.presence > 0.001 && glow.look.particles !== "off"
             opacity: glow.presence
             look: glow.look
             rects: glow.rects
@@ -233,6 +250,17 @@ Scope {
             level: glow.level
             emitting: glow.want
             rounding: glow.rounding
+        }
+
+        // Rim: four 1 px lines at the screen edge, lit while listening.
+        Item {
+            anchors.fill: parent
+            visible: glow.rim && glow.presence > 0.001
+            opacity: glow.presence * (0.3 + 0.55 * glow.glowLevel)
+            Rectangle { anchors { left: parent.left; right: parent.right; top: parent.top } height: 1; color: glow.ink }
+            Rectangle { anchors { left: parent.left; right: parent.right; bottom: parent.bottom } height: 1; color: glow.ink }
+            Rectangle { anchors { top: parent.top; bottom: parent.bottom; left: parent.left } width: 1; color: glow.ink }
+            Rectangle { anchors { top: parent.top; bottom: parent.bottom; right: parent.right } width: 1; color: glow.ink }
         }
     }
 }

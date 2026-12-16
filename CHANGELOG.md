@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.7.2
+
+- Updated the Omarchy guide with Instant setup, microphone use, media
+  controls, spoken corrections and update instructions. The Linux plugin
+  runs the same code as 0.7.1. The app changes in this release are for Mac.
+- Upgrading from 0.6.2? See the 0.7.0 and 0.7.1 entries below for Instant,
+  cleanup, glow shuffle and Omarchy's dictation keys.
+
+## 0.7.1
+
+- Say "scratch that" to take back the sentence you just said: "Send it
+  Tuesday. Scratch that. Send it Wednesday." pastes "Send it Wednesday."
+  Mid-sentence it drops the sentence so far. Works with every model (Voice ›
+  "Say “scratch that” to undo", on by default); with Instant it is settled
+  before and after the cleanup pass.
+- Omarchy's own dictation keys (Alt + Space, Right Alt, F9, Super + Ctrl + X)
+  work with Instant. While Instant is picked, Softly stands in for Voxtype as
+  Omarchy's dictation backend (an omarchy-dictation-softly adapter and a
+  `softly` command in ~/.local/bin); picking another model gives the keys back
+  to Voxtype. A different app picked in Omarchy, Superwhisper say, is left
+  alone. Recordings started from those keys pause media too.
+
+## 0.7.0
+
+- Instant cleans up what you said, like T3 Code: fillers ("um", "uh",
+  "like", "you know"), false starts and repeated words come out, and
+  punctuation, capitals and numbers are fixed ("five thirty pm" becomes
+  "5:30 pm", "twenty five dollars" becomes "$25"). Hex's cleanup tagger
+  runs on the CPU in about 10 ms after Parakeet. If it is missing, fails or
+  misses its deadline, a word list removes fillers. Setting
+  `"removeFillerWords": false` turns both off. About 27 MB more, fetched
+  and checked once. An Instant engine is now brought up to date in the
+  background after a plugin update.
+- Shuffled glows keep the strength and reach you tuned your look to.
+- Shuffle for the recording glow: a different one of the 51 looks at random
+  every time you dictate, never the same twice in a row. Shuffle in the Glow
+  tab (a switch in the narrow panel), or `control.py glow shuffle on|off`.
+  The next look is picked as soon as the glow has faded (0.4 s), or as a new
+  dictation starts while it is too faint to see, so quick dictations in a row
+  each get their own; previews from the gallery still show the look you click.
+- Music and videos pause while you dictate and resume when you stop, with any
+  engine: Spotify, YouTube in the browser, mpv, anything that shows up as a
+  media player (MPRIS), through the shell, with no playerctl needed. Only what
+  Softly paused resumes. On by default; "Pause media while dictating" in
+  Voice settings turns it off. Instant had dropped Voxtype's pause_media.
+  Apps that cannot be paused from outside, Ladybird for one, are muted
+  instead and unmuted when you stop (bin/softly-media, through pactl).
+- The closing sound plays on the key press that stops listening, not when the
+  pill leaves after the paste.
+- Instant, a new speech model: Softly's own engine instead of Voxtype.
+  NVIDIA Parakeet (Unified English 0.6B) through transcribe.cpp, decoded while
+  you talk, with Silero VAD dropping silence and Vulkan when there is a GPU;
+  the pipeline T3 Code uses. On this laptop 33 s of speech took 0.4 to 1 s
+  against 34 s for Voxtype's Accurate, and text is ready about 0.1 s after the
+  key is released. English only; the vocabulary goes in as Parakeet hot words,
+  and fixes, "submit" and the app-aware paste work as before. Picking it
+  downloads about 770 MB (engine and models, checksummed) and needs Node.js
+  and npm; it stops and disables Voxtype, and picking any other model brings
+  Voxtype back. While it is picked, Softly opens the microphone itself with
+  pw-record, only while you dictate.
+
+- Solid Glass, optional: while the Solid Glass material is on
+  (~/.local/state/omarchy-solid-glass/tokens.json says so), the pill is a flat
+  glass capsule (status dot, waveform, mono timer, round close button, and a
+  "Tap Right Alt to finish" line under it), and the bar popover opens as a
+  quick card with five states (ready, listening, transcribing, done, problem).
+  Colours come from the material's tokens, so both follow the theme in dark
+  and light. Without that file Softly looks exactly as before.
+- Screen rim: the glow can be a thin ink line round the screen edge instead
+  (`control.py glow style rim|glow`).
+- integration/SettingsModel.qml: Softly's settings as a model a settings app
+  can load by URL. `control.py state` now reports the default microphone's
+  name, and `control.py service start|stop` starts or stops Voxtype.
+
 ## 0.6.2
 
 - Backups Softly makes of `hyprland.lua` and Voxtype's config are now

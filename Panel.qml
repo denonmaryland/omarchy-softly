@@ -30,16 +30,19 @@ Panel {
 
   property bool loaded: false
   property bool sounds: true
+  property bool pauseMedia: true
   property string pillTheme: "omarchy"
   property bool tapToStart: true
   property bool pill: true
   property bool submitWord: false
+  property bool scratchThat: true
   // The pill follows Omarchy by default; the fixed styles are for the Mac and
   // Windows apps mostly, so the grid stays folded away until asked for.
   property bool stylesOpen: false
   // Recording glow (glow/Looks.js), stored in softly.json "glow".
   property bool glowEnabled: true
   property string glowLook: "milk"
+  property bool glowShuffle: false
   property bool glowCustom: false
   property var glowOverrides: ({})
   readonly property var glowResolved: Looks.resolve({ look: glowLook, overrides: glowOverrides })
@@ -48,6 +51,41 @@ Panel {
   // ---------- Stage layout: a compact card by the bar, or a wide window (E) ----------
   property bool expanded: false
   property bool expandedRead: false
+  property bool wideSetting: false
+
+  // ---------- Solid Glass (optional) ----------
+  // While the material is on (its tokens file says so), the compact popover
+  // is the T1 quick card (GlassCard.qml) in the material's colours, and
+  // "Dictation settings" opens the denon.settings Dictation page when that is
+  // installed. Without either, nothing changes.
+  property var sg: ({})
+  readonly property bool glass: sg.enabled === true
+  readonly property bool cardMode: glass && !expanded
+  FileView {
+    path: Quickshell.env("HOME") + "/.local/state/omarchy-solid-glass/tokens.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: { try { const t = JSON.parse(text()); root.sg = t && t.version === 1 ? t : ({}) } catch (e) { root.sg = ({}) } }
+    onLoadFailed: root.sg = ({})
+  }
+  property bool settingsApp: false
+  FileView {
+    path: root.pluginDir + "/../denon.settings/manifest.json"
+    printErrors: false
+    onLoaded: root.settingsApp = true
+    onLoadFailed: root.settingsApp = false
+  }
+  property string microphone: "Microphone"
+  function openSettings(route) {
+    if (settingsApp) {
+      Quickshell.execDetached(["omarchy-shell", "denon.settings", "page", "dictation" + (route ? "/" + route : "")])
+      close()
+    } else {
+      if (route === "keys") page = "recent"
+      expanded = true
+    }
+  }
   readonly property real sidebarWidth: Style.space(352)
   readonly property var tabs: [{ id: "glow", label: "Glow" }, { id: "pill", label: "Pill" }, { id: "voice", label: "Voice" },
                                { id: "words", label: "Words" }, { id: "recent", label: "Recent" }]
@@ -62,7 +100,7 @@ Panel {
     : daemon === "recording" || daemon === "streaming" ? "LISTENING"
     : daemon === "transcribing" ? "WRITING"
     : omarchyMode && omarchyBackendName && omarchyBackendName !== "Voxtype" ? "READY · " + omarchyBackendName.toUpperCase()
-    : service !== "active" ? "VOXTYPE OFF"
+    : service !== "active" ? (engine === "softly" ? "ENGINE OFF" : "VOXTYPE OFF")
     : "READY · " + (omarchyMode ? "OMARCHY KEYS" : hotkeyLabel.toUpperCase())
 
   // The gallery: a category filter, a search, and a keyboard focus.
@@ -78,7 +116,7 @@ Panel {
   property real demoTime: 0
   property real demoLevel: 0.5
   FrameAnimation {
-    running: root.opened
+    running: root.opened && !root.cardMode
     onTriggered: {
       const dt = Math.min(0.05, frameTime)
       root.demoTime += dt
@@ -112,6 +150,9 @@ Panel {
   readonly property string pillThemeName: Themes.named(pillTheme).name
   property var vocabulary: []
   property string service: "unknown"
+  // "softly" while the Instant model records with Softly's own engine.
+  property string engine: "voxtype"
+  readonly property string engineName: engine === "softly" ? "Softly's engine" : "Voxtype"
   property string daemon: "unknown"
   property string model: ""
   property string speechModel: ""  // fast | balanced | accurate, "" for a model Softly did not pick
@@ -167,7 +208,7 @@ Panel {
     : omarchyMode && !omarchyBackendName ? "Omarchy dictation has no app yet · Setup › Defaults › Dictation"
     : omarchyMode && !omarchyDictation.installed ? omarchyBackendName + " is not installed · Setup › Defaults › Dictation"
     : omarchyMode && omarchyDictation.backend !== "voxtype" ? "Omarchy's keys run " + omarchyBackendName + " · the pill is for Voxtype"
-    : service !== "active" ? "Voxtype is not running"
+    : service !== "active" ? engineName + " is not running"
     : daemon === "recording" || daemon === "streaming" ? "Recording…"
     : daemon === "transcribing" ? "Transcribing…"
     : daemon === "idle" && omarchyMode ? "Ready · Omarchy's keys: " + omarchyKeysText
@@ -180,12 +221,15 @@ Panel {
       const s = JSON.parse(text)
       loaded = true
       sounds = s.sounds !== false
+      pauseMedia = s.pauseMedia !== false
       pillTheme = s.pillTheme || "omarchy"
       tapToStart = s.tapToStart !== false
       submitWord = s.submitWord === true
+      scratchThat = s.scratchThat !== false
       pill = s.pill !== false
       vocabulary = s.vocabulary || []
       service = s.service || "unknown"
+      engine = s.engine === "softly" ? "softly" : "voxtype"
       daemon = s.daemon || "unknown"
       model = s.model || ""
       speechModel = s.speechModel || ""
@@ -201,14 +245,16 @@ Panel {
         setupRetry = !!(s.errors && s.errors.length) || !(setup && setup.complete)
       dictationMode = s.dictationMode === "omarchy" ? "omarchy" : "softly"
       omarchyDictation = s.omarchyDictation || null
-      if (s.glow) { glowEnabled = s.glow.enabled !== false; glowLook = s.glow.look || "milk"; glowCustom = s.glow.custom === true; const o = s.glow.overrides || ({}); if (JSON.stringify(o) !== JSON.stringify(glowOverrides)) glowOverrides = o }
-      if (!expandedRead) { expandedRead = true; expanded = s.panelWide === true; if (setup && !setup.complete) page = "recent" }
+      if (s.glow) { glowEnabled = s.glow.enabled !== false; glowLook = s.glow.look || "milk"; glowShuffle = s.glow.shuffle === true; glowCustom = s.glow.custom === true; const o = s.glow.overrides || ({}); if (JSON.stringify(o) !== JSON.stringify(glowOverrides)) glowOverrides = o }
+      wideSetting = s.panelWide === true
+      microphone = typeof s.microphone === "string" ? s.microphone : "Microphone"
+      if (!expandedRead) { expandedRead = true; expanded = s.panelWide === true && !glass; if (setup && !setup.complete) page = "recent" }
       if (s.update) { update = s.update; checkingUpdate = false }
       if (s.errors && s.errors.length) message = s.errors.join("\n")
-      else if (message.indexOf("Saving") === 0) message = "Saved · Voxtype restarted"
+      else if (message.indexOf("Saving") === 0) message = "Saved · " + engineName + " restarted"
       else if (message.indexOf("Setting up") === 0) message = !(setup && setup.complete) ? "Setup did not finish" : omarchyMode ? "Set up · Omarchy's keys start dictation" : "Set up · hold " + hotkey + " to dictate"
       else if (message.indexOf("Removing") === 0) message = "Softly's setup was removed"
-      else if (message.indexOf("Switching model") === 0 || message.indexOf("Switching language") === 0) message = download ? "" : "Saved · Voxtype restarted"
+      else if (message.indexOf("Switching model") === 0 || message.indexOf("Switching language") === 0) message = download ? "" : "Saved · " + engineName + " restarted"
       else if (message.indexOf("Switching") === 0) message = ""
     } catch (e) { message = "Could not read dictation settings." }
   }
@@ -224,6 +270,11 @@ Panel {
     sounds = on
     message = ""
     send(["set", "sounds", on ? "true" : "false"])
+  }
+  function setPauseMedia(on) {
+    pauseMedia = on
+    message = ""
+    send(["set", "pause-media", on ? "true" : "false"])
   }
   function setTap(on) {
     tapToStart = on
@@ -241,6 +292,11 @@ Panel {
     message = ""
     send(["set", "submit", on ? "true" : "false"])
   }
+  function setScratch(on) {
+    scratchThat = on
+    message = ""
+    send(["set", "scratch", on ? "true" : "false"])
+  }
   function setTheme(id) {
     if (id === pillTheme) return
     pillTheme = id
@@ -254,6 +310,11 @@ Panel {
     message = ""
     send(["glow", on ? "on" : "off"])
     if (on) previewDelay.restart()
+  }
+  function setGlowShuffle(on) {
+    glowShuffle = on
+    message = ""
+    send(["glow", "shuffle", on ? "on" : "off"])
   }
   function setGlowLook(id) {
     if (id === glowLook && !glowCustom) { previewDelay.restart(); return }
@@ -298,23 +359,23 @@ Panel {
     if (!w) return
     wordField.text = ""
     draft = ""
-    message = "Saving and restarting Voxtype…"
+    message = "Saving and restarting " + engineName + "…"
     send(["add", w])
   }
   function removeWord(w) {
-    message = "Saving and restarting Voxtype…"
+    message = "Saving and restarting " + engineName + "…"
     send(["remove", w])
   }
   function chooseModel(id) {
     if (id === speechModel && !download) return
     const m = models.find(x => x.id === id)
-    message = m && m.downloaded ? "Switching model and restarting Voxtype…" : ""
+    message = m && m.downloaded ? "Switching model…" : ""
     send(["model", id])
   }
   function chooseLanguage(code) {
     if (code === language) return
     language = code
-    message = "Switching language and restarting Voxtype…"
+    message = "Switching language and restarting " + engineName + "…"
     send(["language", code])
   }
   function cancelDownload() { download = null; send(["cancel-download"]) }
@@ -363,7 +424,7 @@ Panel {
   onRowCountChanged: if (cursor >= rowCount) cursor = Math.max(0, rowCount - 1)
   Component.onCompleted: refresh()
   onOpenedChanged: {
-    if (opened) { message = ""; refresh(); poll.restart() }
+    if (opened) { message = ""; expanded = glass ? false : wideSetting; refresh(); poll.restart() }
     else { poll.stop(); stylesOpen = false; keysOpen = false; langsOpen = false; galleryFocus = -1; keyboard.forceActiveFocus() }
   }
 
@@ -378,6 +439,10 @@ Panel {
     // Opens on a tab: glow, pill, voice, words or recent (main and settings still work).
     function show(name: string): void { root.page = ({ main: "glow", settings: "voice" })[name] || name; root.open() }
     function expand(on: bool): void { if (root.expanded !== on) root.toggleExpanded() }
+    // UI checks only: draw the Solid Glass card in one state (idle, listening,
+    // processing, done, error) without the microphone. "done" shows a stand-in
+    // line, never a real dictation.
+    function face(name: string): void { glassCard.stage(name) }
     function state(): string {
       return JSON.stringify({loaded: root.loaded, hotkey: root.hotkey, keysOpen: root.keysOpen, sounds: root.sounds, tapToStart: root.tapToStart, pillTheme: root.pillTheme, vocabulary: root.vocabulary,
                              service: root.service, daemon: root.daemon, model: root.model, message: root.message})
@@ -428,7 +493,7 @@ Panel {
   property bool useGlassHost: false
   readonly property var popup: hostLoader.item
   readonly property Item keyboardItem: keyboard
-  readonly property real contentImplicitHeight: side.implicitHeight + Style.space(12) + (page === "glow" ? galleryCol.implicitHeight : content.implicitHeight)
+  readonly property real contentImplicitHeight: cardMode ? glassCard.implicitHeight : side.implicitHeight + Style.space(12) + (page === "glow" ? galleryCol.implicitHeight : content.implicitHeight)
   FileView {
     path: root.pluginDir + "/../denon.bar/panels/PopupPanel.qml"
     printErrors: false
@@ -446,8 +511,9 @@ Panel {
       anchors.fill: parent
       blocked: wordField.activeFocus || heardField.activeFocus || typedField.activeFocus || searchField.activeFocus
       onCloseRequested: root.close()
-      onTabRequested: function(direction) { root.switchPanel(direction) }
+      onTabRequested: function(direction) { if (!root.cardMode) root.switchPanel(direction) }
       onMoveRequested: function(dx, dy) {
+        if (root.cardMode) return
         if (root.page === "glow") {
           const n = root.galleryIds.length
           if (!n) return
@@ -461,10 +527,12 @@ Panel {
         else if (dx && root.cursor === 2 && root.keysOpen && !root.omarchyMode) root.stepHotkey(dx)
       }
       onActivateRequested: {
+        if (root.cardMode) return
         if (root.page === "glow") { if (root.galleryFocus >= 0 && root.galleryIds[root.galleryFocus]) root.setGlowLook(root.galleryIds[root.galleryFocus]) }
         else root.activate()
       }
       onTextKey: function(text, modifiers) {
+        if (root.cardMode) { if (text === "p" || text === "P") root.preview(); return }
         if (text === "e" || text === "E") root.toggleExpanded()
         else if (text === "/" && root.page === "glow" && root.expanded) searchField.forceActiveFocus()
         else if (text >= "1" && text <= "5") root.page = root.tabs[Number(text) - 1].id
@@ -472,8 +540,17 @@ Panel {
       }
 
       // ---------- Stage: hero + tabs (+ tuning in the wide window) ----------
+      GlassCard {
+        id: glassCard
+        visible: root.cardMode
+        width: parent.width
+        softly: root
+        sg: root.sg
+      }
+
       Column {
         id: side
+        visible: !root.cardMode
         x: 0; y: 0
         width: root.expanded ? root.sidebarWidth : parent.width
         spacing: Style.space(12)
@@ -725,7 +802,7 @@ Panel {
       // ---------- Glow tab: every look, live ----------
       Item {
         id: gallery
-        visible: root.page === "glow"
+        visible: root.page === "glow" && !root.cardMode
         x: root.expanded ? root.sidebarWidth + Style.space(24) : 0
         y: root.expanded ? 0 : side.height + Style.space(12)
         width: parent.width - x
@@ -744,9 +821,27 @@ Panel {
               anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(2)
               Text { text: "Looks"; color: root.fg; font.family: root.family; font.pixelSize: Style.space(28); font.weight: Font.Bold; font.letterSpacing: -0.4 }
-              Text { text: Looks.ORDER.length + " glows · click one to keep it and see it on your desktop"; color: root.fg; opacity: 0.55; font.family: root.family; font.pixelSize: Style.font.caption }
+              Text { text: root.glowShuffle ? "Shuffle is on · a different one of the " + Looks.ORDER.length + " glows every time you dictate" : Looks.ORDER.length + " glows · click one to keep it and see it on your desktop"; color: root.fg; opacity: 0.55; font.family: root.family; font.pixelSize: Style.font.caption }
+            }
+            // Shuffle: a random look every dictation instead of the one picked here.
+            Rectangle {
+              id: shuffleChip
+              anchors.right: searchBox.left; anchors.rightMargin: Style.space(8); anchors.verticalCenter: parent.verticalCenter
+              width: shuffleText.implicitWidth + Style.space(28); height: Style.space(36); radius: Style.space(10)
+              color: root.glowShuffle ? root.alphaOf(root.accent, 0.22) : (shuffleMouse.containsMouse ? root.alphaOf(root.fg, 0.08) : root.alphaOf(root.fg, 0.05))
+              border.width: 1; border.color: root.glowShuffle ? root.accent : root.alphaOf(root.fg, 0.12)
+              Text {
+                id: shuffleText
+                anchors.centerIn: parent
+                text: "󰒟  Shuffle"
+                color: root.fg; opacity: root.glowShuffle ? 1 : 0.75
+                font.family: root.family; font.pixelSize: Style.font.body
+                font.weight: root.glowShuffle ? Font.DemiBold : Font.Normal
+              }
+              MouseArea { id: shuffleMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.setGlowShuffle(!root.glowShuffle) }
             }
             Rectangle {
+              id: searchBox
               anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
               width: Style.space(260); height: Style.space(36); radius: Style.space(10)
               color: root.alphaOf(root.fg, 0.05)
@@ -764,6 +859,15 @@ Panel {
                 Text { visible: !searchField.text; text: "Search looks"; color: root.fg; opacity: 0.45; font: searchField.font }
               }
             }
+          }
+
+          SwitchRow {
+            visible: !root.expanded
+            width: parent.width
+            title: "Shuffle looks"
+            caption: "A different glow at random every time you dictate"
+            checked: root.glowShuffle
+            onToggled: root.setGlowShuffle(!root.glowShuffle)
           }
 
           // Categories
@@ -929,7 +1033,7 @@ Panel {
       // The popover is capped at the screen's height; the rest scrolls.
       Flickable {
         id: scroller
-        visible: root.page !== "glow"
+        visible: root.page !== "glow" && !root.cardMode
         x: root.expanded ? root.sidebarWidth + Style.space(24) : 0
         y: root.expanded ? 0 : side.height + Style.space(12)
         width: parent.width - x
@@ -1072,7 +1176,7 @@ Panel {
               Text { id: modelTitle; text: "Model"; color: root.fg; font.family: root.family; font.pixelSize: Style.font.body; font.weight: Font.DemiBold }
               Text {
                 anchors.right: parent.right; anchors.baseline: modelTitle.baseline
-                text: root.speechModel === "parakeet" ? "Detects language" : root.languageName
+                text: root.speechModel === "parakeet" ? "Detects language" : root.speechModel === "instant" ? "English" : root.languageName
                 color: root.fg; opacity: langLinkMouse.containsMouse ? 0.9 : 0.55
                 font.family: root.family; font.pixelSize: Style.font.caption
                 // Language lives further down this tab; unfold it and bring it into view.
@@ -1157,6 +1261,16 @@ Panel {
 
 
         SwitchRow {
+          visible: root.page === "voice"
+          width: parent.width
+          title: "Pause media while dictating"
+          caption: "Music and videos pause when you start talking and resume when you stop"
+          checked: root.pauseMedia
+          onToggled: root.setPauseMedia(!root.pauseMedia)
+        }
+
+
+        SwitchRow {
           // Omarchy's own keys toggle (Alt + Space) and hold (Right Alt) without Softly.
           visible: root.page === "voice" && !root.omarchyMode
           width: parent.width
@@ -1177,6 +1291,16 @@ Panel {
           checked: root.submitWord
           enabled: !root.busy
           onToggled: root.setSubmit(!root.submitWord)
+        }
+
+        SwitchRow {
+          visible: root.page === "voice"
+          width: parent.width
+          title: "Say “scratch that” to undo"
+          caption: "Drops the sentence you just said, and what comes after takes its place"
+          checked: root.scratchThat
+          enabled: !root.busy
+          onToggled: root.setScratch(!root.scratchThat)
         }
 
 
@@ -1453,6 +1577,7 @@ Panel {
               Text {
                 width: parent.width; wrapMode: Text.WordWrap
                 text: root.speechModel === "parakeet" ? "Parakeet detects the language itself"
+                  : root.speechModel === "instant" ? "Instant is English only · another language switches to Balanced"
                   : root.languageName + (root.language === "en" ? "" : " · uses the multilingual model")
                 color: root.alphaOf(root.fg, 0.5); font.family: root.family; font.pixelSize: Style.font.caption
               }
